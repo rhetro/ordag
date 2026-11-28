@@ -2,11 +2,11 @@
 
 Ordag is a memory-efficient, safety-focused Directed Acyclic Graph (DAG) execution engine built in Rust, powered by the `ordex` crate. 
 
-Its defining feature is the **Static Alias Proof** performed during graph compilation. By mathematically proving the absence of data conflicts (Write-Write, Read-Write) before execution, Ordag provides a perfectly safe "execution plan" without incurring the runtime overhead of Rust's borrow checker or complex locking mechanisms.
+Its defining feature is the **Static Alias Proof** performed during graph compilation. By mathematically proving the absence of data conflicts (Write-Write, Read-Write, and cross-layer Use-After-Mutate) before execution, Ordag provides a perfectly safe "execution plan" without incurring the runtime overhead of Rust's borrow checker or complex locking mechanisms.
 
 ## Core Philosophy
 
-1. **Mathematical Certainty**: Utilizing Kahn's algorithm and Stream ID tracking, Ordag detects structural aliases at compile-time. This eliminates data race risks and ensures that the execution layers returned by the engine are 100% mathematically safe to execute.
+1. **Mathematical Certainty**: Utilizing Kahn's algorithm, Stream ID tracking, and active stream-head verification, Ordag detects both intra-layer and cross-layer structural aliases at compile-time. This eliminates data race and use-after-mutate risks, ensuring that the execution layers returned by the engine are 100% mathematically safe to execute.
 2. **Infrastructure for Any Execution**: Ordag takes responsibility *only* up to generating the execution plan (layers). The actual execution loop lives entirely in the user's space. This gives you the ultimate freedom to choose the best strategy for your domain: single-threaded cache optimization, multi-threaded parallelization, or GPU task dispatching.
 3. **Hardware Saturation**: Thanks to `ordex`'s contiguous memory layout, Ordag serves as a top-tier fast general-purpose arena. Furthermore, under specific conditions (single-threaded, in-place mutation), it unlocks extreme performance that pushes the physical limits of hardware bandwidth.
 
@@ -16,7 +16,7 @@ Add Ordag to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ordag = "0.2.0"
+ordag = "0.2.1"
 ```
 
 Run the built-in template to see how to define your domain, compile the graph, and write the execution loop:
@@ -63,7 +63,7 @@ fn main() {
     let node_b = engine.add_node(MyOp::Multiplier { factor: 2.0 }, vec![node_a]);
 
     // 4. Compile: Mathematically prove the absence of structural aliases
-    // If there is a Read-Write or Write-Write conflict, it panics here.
+    // If there is a Read-Write, Write-Write, or cross-layer Use-After-Mutate conflict, it panics here.
     engine.compile(); 
 
     // 5. Execute: The engine yields perfectly safe layers to process
@@ -91,12 +91,12 @@ By combining single-threaded execution with the `ordex` crate's `align!` macro a
 Benchmarked in Release mode (`opt-level = 3`, `lto = "fat"`):
 
 **1. Deep Chain (10,001 nodes — 10,000 sequential in-place mutations)**
-- **Build Phase (Compile & Prove)**: ~2.40 ms (`O(N+E)` CSR & epoch static analysis)
-- **Execute Phase (Extreme Path)**: ~365 µs (~36 ns per node, zero-allocation layer traversal)
+- **Build Phase (Compile & Prove)**: ~1.11 ms (`O(N+E)` CSR, epoch, and active stream-head static analysis)
+- **Execute Phase (Extreme Path)**: ~177 µs (~18 ns per node, zero-allocation layer traversal)
 
 **2. Wide / Fan-Out DAG (20,000 nodes — 10,000 parallel streams)**
-- **Build Phase (Compile & Prove)**: ~1.89 ms (`O(N+E)` CSR & epoch static analysis)
-- **Execute Phase (Batch Routing via `ordex` v0.3.0)**: ~1.04 ms (~52 ns per node, including buffer allocation and strict ascending batch mutation)
+- **Build Phase (Compile & Prove)**: ~1.01 ms (`O(N+E)` CSR, epoch, and active stream-head static analysis)
+- **Execute Phase (Batch Routing via `ordex` v0.3.0)**: ~519 µs (~26 ns per node, including buffer allocation and strict ascending batch mutation)
 
 ## Usage Contract
 - **Append-Only**: Nodes can only be added. To restructure the graph, drop the `OrdagEngine` and rebuild it.

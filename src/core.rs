@@ -68,6 +68,7 @@ struct BuildWorkspace {
     write_cursor: Vec<u32>,
     csr_edges: Vec<Index>,
     stream_origins: Vec<u32>,
+    stream_head: Vec<u32>,
     access_epoch: Vec<u32>,
     access_mode: Vec<AccessMode>,
     current_epoch: u32,
@@ -81,6 +82,7 @@ impl BuildWorkspace {
             write_cursor: Vec::new(),
             csr_edges: Vec::new(),
             stream_origins: Vec::new(),
+            stream_head: Vec::new(),
             access_epoch: Vec::new(),
             access_mode: Vec::new(),
             current_epoch: 0,
@@ -105,6 +107,9 @@ impl BuildWorkspace {
 
         self.stream_origins.clear();
         self.stream_origins.resize(node_count, 0);
+
+        self.stream_head.clear();
+        self.stream_head.resize(node_count, u32::MAX);
 
         if self.access_epoch.len() < node_count {
             self.access_epoch.resize(node_count, 0);
@@ -150,13 +155,32 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
 
     pub fn add_node<I: AsRef<[Index]>>(&mut self, op: Op, inputs: I) -> Index {
         let inputs_slice = inputs.as_ref();
+        let expected_inputs = op.expected_input_count();
 
-        // [Fail-fast] Validate the node's shape (input count).
+        // [Fail-fast] Validate the node's shape (input count and pin index bounds).
         assert_eq!(
             inputs_slice.len(),
-            op.expected_input_count(),
+            expected_inputs,
             "Critical Error: Input count mismatch for the given operation."
         );
+
+        for &pin in op.mutable_input_indices() {
+            assert!(
+                pin < expected_inputs,
+                "Critical Error: Mutable input pin index {} out of bounds for expected_input_count {}.",
+                pin,
+                expected_inputs
+            );
+        }
+
+        for &pin in op.read_input_indices() {
+            assert!(
+                pin < expected_inputs,
+                "Critical Error: Read input pin index {} out of bounds for expected_input_count {}.",
+                pin,
+                expected_inputs
+            );
+        }
 
         // [Fail-fast] Prevent references to non-existent nodes to ensure graph integrity.
         for &input_id in inputs_slice {
@@ -201,7 +225,7 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
     }
 
     /// Analyzes the DAG in O(N+E) and builds execution layers with mathematically proven safety.
-    /// It tracks stream origins and emulates Rust's borrow checker rules statically.
+    /// It tracks stream origins and active stream heads to enforce Rust's borrow checker rules statically.
     fn build_execution_layers(&mut self) {
         let n = self.all_nodes.len();
         if n == 0 {
@@ -257,10 +281,9 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
 
         while !current_layer.is_empty() {
             processed_count += current_layer.len();
-            layers.push(current_layer.clone());
 
             let mut next_layer = Vec::new();
-            for node_id in current_layer {
+            for &node_id in &current_layer {
                 let p_idx = node_id.index as usize;
                 let start = self.ws.csr_offsets[p_idx] as usize;
                 let end = self.ws.csr_offsets[p_idx + 1] as usize;
@@ -273,6 +296,7 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
                     }
                 }
             }
+            layers.push(current_layer);
             current_layer = next_layer;
         }
 
@@ -281,16 +305,18 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
             "Compile Error: Cycle detected in node graph. Must be a strictly acyclic DAG."
         );
 
-        // 3. Static Alias Proof: Track Stream IDs and enforce Read/Write exclusivity
+        // 3. Static Alias Proof: Track Stream IDs and active stream heads across all layers
         for layer in &layers {
             let epoch = self.ws.next_epoch();
 
             for &node_id in layer {
                 let node = self.nodes.get(node_id).unwrap();
                 let inputs = node.inputs(&self.input_pool);
+                let mut_indices = node.op.mutable_input_indices();
+                let read_indices = node.op.read_input_indices();
 
                 // A. Validate Write (mutation) requests
-                for &input_idx in node.op.mutable_input_indices() {
+                for &input_idx in mut_indices {
                     let target_id = inputs[input_idx];
                     let stream_id = self.ws.stream_origins[target_id.index as usize] as usize;
                     if self.ws.access_epoch[stream_id] == epoch {
@@ -299,12 +325,18 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
                             stream_id
                         );
                     }
+                    if self.ws.stream_head[stream_id] != target_id.index {
+                        panic!(
+                            "Compile Error: Structural Alias Detected (Cross-Layer Write-Write / Use-After-Mutate). Stream ID {} was already mutated by a prior layer. Transaction aborted.",
+                            stream_id
+                        );
+                    }
                     self.ws.access_epoch[stream_id] = epoch;
                     self.ws.access_mode[stream_id] = AccessMode::Write;
                 }
 
                 // B. Validate Read (immutable) requests
-                for &input_idx in node.op.read_input_indices() {
+                for &input_idx in read_indices {
                     let target_id = inputs[input_idx];
                     let stream_id = self.ws.stream_origins[target_id.index as usize] as usize;
                     if self.ws.access_epoch[stream_id] == epoch {
@@ -318,18 +350,33 @@ impl<Op: TopologyRules> OrdagEngine<Op> {
                         self.ws.access_epoch[stream_id] = epoch;
                         self.ws.access_mode[stream_id] = AccessMode::Read;
                     }
+                    if self.ws.stream_head[stream_id] != target_id.index {
+                        panic!(
+                            "Compile Error: Structural Alias Detected (Cross-Layer Read-Write / Use-After-Mutate). Stream ID {} was already mutated by a prior layer. Transaction aborted.",
+                            stream_id
+                        );
+                    }
                 }
 
-                // C. Record stream propagation
-                let mut_indices = node.op.mutable_input_indices();
+                // C. Record stream propagation and advance active stream heads
                 if mut_indices.is_empty() {
-                    // Generator node: Becomes the origin of a new stream
+                    // Generator node: Becomes the origin and active head of a new stream
                     self.ws.stream_origins[node_id.index as usize] = node_id.index;
+                    self.ws.stream_head[node_id.index as usize] = node_id.index;
                 } else {
-                    // Mutator node: Inherits the Stream ID from its parent to enable in-place updates
+                    // Mutator node: Inherits the Stream ID from its primary mutable input
+                    // and advances the active head to this node.
                     let parent_id = inputs[mut_indices[0]];
                     let parent_stream = self.ws.stream_origins[parent_id.index as usize];
                     self.ws.stream_origins[node_id.index as usize] = parent_stream;
+                    self.ws.stream_head[parent_stream as usize] = node_id.index;
+
+                    // Additional mutable inputs are consumed in-place and cannot be accessed via stale handles.
+                    for &extra_idx in &mut_indices[1..] {
+                        let extra_parent = inputs[extra_idx];
+                        let extra_stream = self.ws.stream_origins[extra_parent.index as usize];
+                        self.ws.stream_head[extra_stream as usize] = u32::MAX;
+                    }
                 }
             }
         }
