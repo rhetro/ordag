@@ -16,7 +16,7 @@ Add Ordag to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ordag = "0.2.1"
+ordag = "0.2.2"
 ```
 
 Run the built-in template to see how to define your domain, compile the graph, and write the execution loop:
