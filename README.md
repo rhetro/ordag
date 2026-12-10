@@ -99,8 +99,11 @@ Benchmarked in Release mode (`opt-level = 3`, `lto = "fat"`):
 - **Execute Phase (Batch Routing via `ordex` v0.3.0)**: ~519 µs (~26 ns per node, including buffer allocation and strict ascending batch mutation)
 
 ## Usage Contract
+
 - **Append-Only**: Nodes can only be added. To restructure the graph, drop the `OrdagEngine` and rebuild it.
-- **Fail-Fast**: Invalid inputs, cyclic dependencies, or structural aliases will cause an immediate, unrecoverable panic at compile-time. We do not return graceful errors for structural flaws; we abort to guarantee safety.
+- **Two-Tier Verification API (Fail-Fast & Fallible)**:
+  - **Fail-Fast (`add_node` / `compile`)**: Panics immediately on invalid inputs, cyclic dependencies, or structural aliases—ideal for static pipelines where topology bugs are programmer errors.
+  - **Fallible (`try_add_node` / `try_compile`)**: Returns a zero-allocation `Result<_, OrdagError>` (`Copy + Eq + Error`) with strong exception safety and zero panics—built for `panic = "abort"` runtimes and untrusted external graph definitions.
 
 ## License
 

@@ -3,4 +3,4 @@
 pub mod core;
 pub mod prelude;
 
-pub use crate::core::{Node, OrdagEngine, TopologyRules};
+pub use crate::core::{AccessKind, Node, OrdagEngine, OrdagError, TopologyRules};

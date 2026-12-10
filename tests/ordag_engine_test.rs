@@ -68,9 +68,7 @@ fn test_fail_fast_foreign_input() {
 }
 
 #[test]
-#[should_panic(
-    expected = "Compile Error: Structural Alias Detected (Write-Write or Read-Write conflict)"
-)]
+#[should_panic(expected = "Compile Error: Structural Alias Detected (Write-Write conflict)")]
 fn test_compile_error_write_write_conflict() {
     let mut engine = OrdagEngine::<TestOp>::new();
     let circle = engine.add_node(
